@@ -111,22 +111,31 @@ def main():
         warn(f"Schema not found next to installer ({schema_src}); the status line will")
         warn("use its built-in default values until the schema is present.")
 
-    # Copy the platform launcher and build the settings.json command for it.
+    # Build the settings.json command. On Windows, point statusLine straight at
+    # the Python interpreter this installer is itself running under
+    # (sys.executable) instead of routing every tick through the PowerShell
+    # shim: powershell.exe's cold start alone costs ~700ms (measured), roughly
+    # 15x the render itself, and Claude Code respawns the process every tick
+    # (refreshInterval, default 1s below), so that cost was being paid over and
+    # over. sys.executable is guaranteed to be a real interpreter here — the
+    # Microsoft Store python.exe stub could never have gotten this installer
+    # running — so no per-tick py/python/python3 probing is needed either.
+    # render.py already sets UTF-8 stdin/stdout itself, which was the shim's
+    # other reason to exist, so nothing is lost by skipping it.
     if is_windows:
-        launcher_src = os.path.join(here, "statusline.ps1")
-        launcher_dest = os.path.join(cfg_dir, "claude-statusline.ps1")
-        shutil.copyfile(launcher_src, launcher_dest)
-        command = (
-            "powershell.exe -NoProfile -ExecutionPolicy Bypass "
-            f"-File '{launcher_dest}'"
-        )
+        ps1_src = os.path.join(here, "statusline.ps1")
+        ps1_dest = os.path.join(cfg_dir, "claude-statusline.ps1")
+        shutil.copyfile(ps1_src, ps1_dest)
+        ok(f"Installed PowerShell shim → {ps1_dest} {DIM}(kept for manual/troubleshooting use, not used by default){NC}")
+        command = f"'{sys.executable}' '{render_dest}'"
+        ok(f"statusLine wired directly to Python → {sys.executable}")
     else:
         launcher_src = os.path.join(here, "statusline.sh")
         launcher_dest = os.path.join(cfg_dir, "claude-statusline.sh")
         shutil.copyfile(launcher_src, launcher_dest)
         make_executable(launcher_dest)
         command = launcher_dest
-    ok(f"Installed launcher → {launcher_dest}")
+        ok(f"Installed launcher → {launcher_dest}")
 
     # Create a default (empty) settings file on first install; never overwrite.
     # Empty means "all defaults active"; the file only ever holds user overrides.

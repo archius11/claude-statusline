@@ -14,8 +14,8 @@ import json
 import os
 
 # Substring that identifies OUR statusLine command. It must match both the Unix
-# launcher path (.../claude-statusline.sh) and the Windows command
-# (powershell ... -File '...claude-statusline.ps1'), so we key on the shared
+# launcher path (.../claude-statusline.sh) and the Windows command (which
+# invokes .../claude-statusline-render.py directly), so we key on the shared
 # stem rather than a single filename.
 MARKER = "claude-statusline"
 

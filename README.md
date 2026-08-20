@@ -19,7 +19,7 @@ It runs on Linux, WSL, macOS, and Windows. On its own it prints one clean line. 
 | macOS | Full support. |
 | Windows (PowerShell) | Full support. You get the single line; claude-buddy isn't available on Windows. |
 
-The renderer is one Python file that behaves the same everywhere. Each platform adds only a small launcher that passes Claude Code's JSON to that renderer: a bash script on Linux, WSL, and macOS, and a PowerShell script on Windows.
+The renderer is one Python file that behaves the same everywhere. On Linux, WSL, and macOS a small bash launcher passes Claude Code's JSON to it. On Windows, the installer points `statusLine` straight at the Python interpreter it resolved at install time — no PowerShell shim in the hot path, since starting a fresh `powershell.exe` every tick costs roughly 15x what the render itself does. A PowerShell launcher (`statusline.ps1`) still ships for manual use if you need it.
 
 ## What you get
 
@@ -82,7 +82,20 @@ On Linux, WSL, or macOS:
 }
 ```
 
-On Windows:
+On Windows, point it straight at your Python interpreter and the renderer — this is what the installer itself does, and it avoids starting a fresh `powershell.exe` (roughly 15x the cost of the render itself) on every tick:
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "'C:\\path\\to\\python.exe' 'C:\\path\\to\\claude-statusline-render.py'",
+    "padding": 1,
+    "refreshInterval": 1
+  }
+}
+```
+
+`statusline.ps1` still works if you'd rather have PowerShell re-probe for a Python interpreter on every tick (e.g. you move the interpreter around and don't want to update the path by hand) — just know it costs a lot more per tick:
 
 ```json
 {
@@ -167,7 +180,9 @@ This restores the status line you had before, from the backup, and removes the f
 <details>
 <summary>Troubleshooting</summary>
 
-**Blank status line?** Check that Python 3 is on your `PATH`. Run `command -v python3` on Unix, or `py -3 --version` (or `python --version`) on Windows.
+**Blank status line?** Check that Python 3 is on your `PATH`. Run `command -v python3` on Unix, or `py -3 --version` (or `python --version`) on Windows. On Windows, the installer bakes in the interpreter path it resolved at install time (see above) rather than re-probing every tick — if you later move, upgrade, or uninstall that Python, re-run `install.ps1` to re-resolve it.
+
+**On Windows, high idle CPU / many `powershell.exe` processes piling up?** You're likely on an older install (or a hand-wired `statusLine`) that still routes every tick through `statusline.ps1`. Re-run `install.ps1` to switch to the direct-Python `statusLine` command described above — it removes the PowerShell start from the hot path entirely. If you're intentionally keeping the PowerShell shim, don't set `refreshInterval` below its actual tick time (a full `powershell.exe` cold start alone is commonly 500ms+); a too-low interval makes Claude Code kill and respawn the process before it finishes, which compounds under load instead of recovering.
 
 **Numbers don't line up?** Use a wide enough terminal and a font with box-drawing and Braille glyphs. Most monospace fonts have them. On Windows, a modern terminal such as Windows Terminal renders the colours and glyphs best.
 

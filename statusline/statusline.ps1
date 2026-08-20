@@ -1,6 +1,15 @@
-# claude-statusline launcher (Windows / PowerShell).
+# claude-statusline launcher (Windows / PowerShell) — OPTIONAL, manual/
+# troubleshooting use only. install.py no longer wires this in by default: a
+# fresh powershell.exe per tick costs ~700ms to start, roughly 15x the render
+# itself, and Claude Code respawns the statusLine process every tick
+# (refreshInterval). The installer instead points statusLine straight at the
+# Python interpreter it resolved at install time (see install.py), which
+# already does everything this shim does (UTF-8 stdin/stdout is set in
+# claude-statusline-render.py itself) without paying for a PowerShell start.
 #
-# All rendering logic lives in claude-statusline-render.py — one Python core
+# Use this file only if direct invocation doesn't work for your setup — e.g.
+# you want per-tick interpreter probing/fallback instead of a fixed path. All
+# rendering logic lives in claude-statusline-render.py — one Python core
 # shared with statusline.sh (Linux / WSL / macOS). This shim sets UTF-8 output
 # so box-drawing / emoji glyphs survive, then hands Claude Code's JSON (stdin)
 # straight to Python. If no Python is found we degrade to a bare directory line
