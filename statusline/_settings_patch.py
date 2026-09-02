@@ -109,12 +109,20 @@ def install(settings_path, command, backup_path):
                 _write_backup(old, secondary)
                 backed_up = secondary
 
-    settings["statusLine"] = {
+    new_status_line = {
         "type": "command",
         "command": command,
         "padding": 1,
-        "refreshInterval": 1,
     }
+    # No refreshInterval: Claude Code also redraws the status line on its own
+    # events, not just the timer, so omitting it doesn't leave the line stale
+    # -- it just stops paying for an extra process spawn on a fixed clock (a
+    # real cost on Windows). If the user, or an older version of this
+    # installer, already set one on OUR statusLine, keep it rather than
+    # silently discarding a choice they made on purpose.
+    if is_ours(old) and isinstance(old, dict) and "refreshInterval" in old:
+        new_status_line["refreshInterval"] = old["refreshInterval"]
+    settings["statusLine"] = new_status_line
     _atomic_write_json(settings_path, settings)
     return backed_up
 

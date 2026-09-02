@@ -76,21 +76,19 @@ On Linux, WSL, or macOS:
   "statusLine": {
     "type": "command",
     "command": "/absolute/path/to/statusline.sh",
-    "padding": 1,
-    "refreshInterval": 1
+    "padding": 1
   }
 }
 ```
 
-On Windows, point it straight at your Python interpreter and the renderer — this is what the installer itself does, and it avoids starting a fresh `powershell.exe` (roughly 15x the cost of the render itself) on every tick:
+On Windows, point it straight at your Python interpreter and the renderer — this is what the installer itself does, and it avoids starting a fresh `powershell.exe` (roughly 15x the cost of the render itself) on every tick. `-I` runs the interpreter in isolated mode, skipping site-packages / `PYTHON*` env processing that the (stdlib-only) renderer never needs:
 
 ```json
 {
   "statusLine": {
     "type": "command",
-    "command": "'C:\\path\\to\\python.exe' 'C:\\path\\to\\claude-statusline-render.py'",
-    "padding": 1,
-    "refreshInterval": 1
+    "command": "'C:\\path\\to\\python.exe' -I 'C:\\path\\to\\claude-statusline-render.py'",
+    "padding": 1
   }
 }
 ```
@@ -102,11 +100,12 @@ On Windows, point it straight at your Python interpreter and the renderer — th
   "statusLine": {
     "type": "command",
     "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\\path\\to\\statusline.ps1'",
-    "padding": 1,
-    "refreshInterval": 1
+    "padding": 1
   }
 }
 ```
+
+None of these set `refreshInterval`: Claude Code redraws the status line on its own events too, not just the timer, so leaving it unset doesn't freeze the line — it just stops paying for an extra process spawn on a fixed clock as well. Set one only if you specifically want a guaranteed periodic tick (see the CPU note below before picking a value on Windows).
 </details>
 
 ## Configure

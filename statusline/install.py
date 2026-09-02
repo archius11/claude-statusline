@@ -115,11 +115,11 @@ def main():
     # the Python interpreter this installer is itself running under
     # (sys.executable) instead of routing every tick through the PowerShell
     # shim: powershell.exe's cold start alone costs ~700ms (measured), roughly
-    # 15x the render itself, and Claude Code respawns the process every tick
-    # (refreshInterval, default 1s below), so that cost was being paid over and
-    # over. sys.executable is guaranteed to be a real interpreter here — the
-    # Microsoft Store python.exe stub could never have gotten this installer
-    # running — so no per-tick py/python/python3 probing is needed either.
+    # 15x the render itself, and Claude Code respawns the process on every
+    # redraw, so that cost was being paid over and over. sys.executable is
+    # guaranteed to be a real interpreter here — the Microsoft Store python.exe
+    # stub could never have gotten this installer running — so no per-tick
+    # py/python/python3 probing is needed either.
     # render.py already sets UTF-8 stdin/stdout itself, which was the shim's
     # other reason to exist, so nothing is lost by skipping it.
     if is_windows:
