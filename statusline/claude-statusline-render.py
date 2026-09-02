@@ -215,7 +215,10 @@ def git_info(cwd):
     # empty values, never a crash. (Unlike a single shared cache file, the
     # per-directory key keeps separate repos / worktrees from clobbering each
     # other, and mtime comes from os.path.getmtime so it is correct everywhere.)
-    GIT_CACHE_TTL = 3
+    # Must stay >= the statusLine refreshInterval, or every tick misses the
+    # cache and forks git again -- this has already regressed once when the
+    # interval was raised without touching this constant.
+    GIT_CACHE_TTL = 30
     key = hashlib.sha256(cwd.encode("utf-8", "replace")).hexdigest()[:16]
     cache_path = os.path.join(tempfile.gettempdir(), f"claude-statusline-git.{key}.json")
 
