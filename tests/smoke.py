@@ -8,11 +8,15 @@
 #
 # Run:  python tests/smoke.py
 
+import importlib.util
+import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -46,6 +50,19 @@ def run(cmd, payload=None, env_extra=None):
     # code page on Windows and the bar / progress-bar assertions would misfire.
     return subprocess.run(cmd, input=payload, text=True, encoding="utf-8",
                           capture_output=True, env=env)
+
+
+def _load_render():
+    # Imports the renderer as a module (its filename has dashes, hence the
+    # explicit loader) so the tick-lock / branch-detection helpers below can be
+    # called directly. This is safe to do more than once: the module's
+    # top-level code has no I/O beyond reconfiguring stdio encoding, and the
+    # `if __name__ == "__main__":` guard means importing it never renders
+    # anything or takes the tick lock.
+    spec = importlib.util.spec_from_file_location("render_under_test", RENDER)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def no_buddy(sandbox):
@@ -309,6 +326,220 @@ def test_buddy_discovery_via_registration():
         check("\n" in r.stdout.strip(), "registration discovery: info woven into art")
 
 
+def _git_env(ghome):
+    # Isolate from the host's own git identity/config: no user.name/email is
+    # required (author/committer come from env), GIT_CONFIG_NOSYSTEM skips
+    # /etc/gitconfig, and pointing HOME/USERPROFILE at an empty sandbox dir
+    # keeps a host ~/.gitconfig (e.g. commit.gpgsign=true) from breaking the
+    # test commits below.
+    env = dict(os.environ)
+    env.update({
+        "GIT_AUTHOR_NAME": "smoke", "GIT_AUTHOR_EMAIL": "smoke@test.local",
+        "GIT_COMMITTER_NAME": "smoke", "GIT_COMMITTER_EMAIL": "smoke@test.local",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "HOME": ghome, "USERPROFILE": ghome,
+    })
+    return env
+
+
+def _git(cwd, env, *args):
+    return subprocess.run(["git", "-c", "commit.gpgsign=false", *args], cwd=cwd, env=env,
+                          capture_output=True, text=True, check=True)
+
+
+def _commit_one_file(repo, env, name="f.txt", content="1"):
+    with open(os.path.join(repo, name), "w") as f:
+        f.write(content)
+    _git(repo, env, "add", name)
+    _git(repo, env, "commit", "-q", "-m", "init")
+
+
+def test_branch_detection():
+    # _branch_from_head / _git_dir replace `git rev-parse --abbrev-ref HEAD`
+    # (plus `--short HEAD` on detached HEAD) with a direct read of .git/HEAD.
+    # Compares against real git's own answer wherever that's meaningful.
+    if not shutil.which("git"):
+        return
+    render = _load_render()
+    with tempfile.TemporaryDirectory() as sb:
+        ghome = os.path.join(sb, "_ghome")
+        os.makedirs(ghome)
+        env = _git_env(ghome)
+
+        repo = os.path.join(sb, "repo")
+        os.makedirs(repo)
+        _git(repo, env, "init", "-q")
+        _commit_one_file(repo, env)
+        real_branch = _git(repo, env, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+
+        check(render._branch_from_head(repo) == real_branch, "branch: repo root")
+
+        sub = os.path.join(repo, "a", "b")
+        os.makedirs(sub)
+        check(render._branch_from_head(sub) == real_branch,
+              "branch: subdir two levels down walks up to the repo root")
+
+        _git(repo, env, "checkout", "-q", "-b", "feature/nested")
+        check(render._branch_from_head(repo) == "feature/nested",
+              "branch: a slash in the name is kept intact, not truncated to the last segment")
+
+        sha = _git(repo, env, "rev-parse", "HEAD").stdout.strip()
+        _git(repo, env, "checkout", "-q", sha)
+        short = _git(repo, env, "rev-parse", "--short", "HEAD").stdout.strip()
+        check(render._branch_from_head(repo) == "@" + short,
+              "branch: detached HEAD shows '@' + the short commit, matching git's own --short")
+        _git(repo, env, "checkout", "-q", "feature/nested")
+
+        wt = os.path.join(sb, "wt")
+        _git(repo, env, "worktree", "add", "-q", "-b", "wtbranch", wt)
+        check(os.path.isfile(os.path.join(wt, ".git")),
+              "branch: worktree sanity check -- its .git is a file, not a directory")
+        check(render._branch_from_head(wt) == "wtbranch",
+              "branch: worktree whose .git is a 'gitdir:' pointer file resolves correctly")
+
+        outside = os.path.join(sb, "outside")
+        os.makedirs(outside)
+        check(render._git_dir(outside) == "", "branch: a non-repo directory has no .git dir")
+        check(render._branch_from_head(outside) == "", "branch: a non-repo directory has no branch")
+
+        # Dirty detection (single `status --porcelain -uno` call). Each case
+        # gets its own repo, since git_info() caches its result per working
+        # directory for GIT_CACHE_TTL seconds -- reusing one cwd across cases
+        # here would just read back the first case's cached answer.
+        clean_repo = os.path.join(sb, "clean")
+        os.makedirs(clean_repo)
+        _git(clean_repo, env, "init", "-q")
+        _commit_one_file(clean_repo, env)
+        _, clean_dirty = render.git_info(clean_repo)
+        check(clean_dirty is False, "dirty: a freshly committed repo is clean")
+
+        untracked_repo = os.path.join(sb, "untracked")
+        os.makedirs(untracked_repo)
+        _git(untracked_repo, env, "init", "-q")
+        _commit_one_file(untracked_repo, env)
+        with open(os.path.join(untracked_repo, "new.txt"), "w") as f:
+            f.write("x")
+        _, untracked_dirty = render.git_info(untracked_repo)
+        check(untracked_dirty is False, "dirty: an untracked file alone is not dirty (-uno)")
+
+        modified_repo = os.path.join(sb, "modified")
+        os.makedirs(modified_repo)
+        _git(modified_repo, env, "init", "-q")
+        _commit_one_file(modified_repo, env)
+        with open(os.path.join(modified_repo, "f.txt"), "w") as f:
+            f.write("2")
+        _, modified_dirty = render.git_info(modified_repo)
+        check(modified_dirty is True, "dirty: editing a tracked file is detected")
+
+
+def test_tick_lock():
+    render = _load_render()
+    with tempfile.TemporaryDirectory() as sb:
+        lock_path = os.path.join(sb, "t.lock")
+
+        check(render._pid_alive(os.getpid()) is True,
+              "tick lock: our own pid is recognised as alive")
+
+        check(render._acquire_tick_lock(lock_path) is True, "tick lock: a free lock is acquired")
+        check(os.path.isfile(lock_path), "tick lock: acquiring creates the lock file")
+
+        check(render._acquire_tick_lock(lock_path) is False,
+              "tick lock: a lock held by a live pid is not handed over")
+
+        render._release_tick_lock(lock_path)
+        check(not os.path.exists(lock_path), "tick lock: releasing removes the lock file")
+
+        # A pid this large is never a real running process on either platform.
+        with open(lock_path, "w") as f:
+            f.write("999999")
+        check(render._acquire_tick_lock(lock_path) is True,
+              "tick lock: a lock left by a certainly-dead pid is reclaimed")
+        render._release_tick_lock(lock_path)
+
+
+def test_tick_session_isolation():
+    # The lock/frame key must include session_id: two Claude Code windows
+    # sharing one ~/.claude must not serialise against each other or show one
+    # another's frame.
+    render = _load_render()
+    lock_a1, last_a1 = render._tick_paths("session-a")
+    lock_a2, last_a2 = render._tick_paths("session-a")
+    lock_b, last_b = render._tick_paths("session-b")
+    check((lock_a1, last_a1) == (lock_a2, last_a2),
+          "session isolation: the same session_id maps to the same lock/frame paths")
+    check(lock_a1 != lock_b and last_a1 != last_b,
+          "session isolation: different session_ids map to different lock/frame paths")
+
+
+def test_read_payload_stdin_and_priority():
+    render = _load_render()
+    real_stdin = sys.stdin
+    had_override = "INPUT_JSON" in os.environ
+    saved_override = os.environ.get("INPUT_JSON")
+    try:
+        # No INPUT_JSON set: stdin is read once and stashed into INPUT_JSON so
+        # main() (which reads INPUT_JSON-or-stdin) sees the same payload.
+        os.environ.pop("INPUT_JSON", None)
+        sys.stdin = io.StringIO('{"session_id": "stdin-sid"}')
+        sid = render._read_payload()
+        check(sid == "stdin-sid", "read_payload: session_id is extracted from stdin")
+        check(os.environ.get("INPUT_JSON") == '{"session_id": "stdin-sid"}',
+              "read_payload: stdin contents are stashed into INPUT_JSON for main()")
+
+        # INPUT_JSON set from the outside must win over stdin (main()'s
+        # existing test-friendly contract), and must not be overwritten.
+        os.environ["INPUT_JSON"] = '{"session_id": "override-sid"}'
+        sys.stdin = io.StringIO('{"session_id": "stdin-sid-2"}')
+        sid2 = render._read_payload()
+        check(sid2 == "override-sid", "read_payload: INPUT_JSON set externally wins over stdin")
+        check(os.environ.get("INPUT_JSON") == '{"session_id": "override-sid"}',
+              "read_payload: an externally-set INPUT_JSON is left untouched")
+    finally:
+        sys.stdin = real_stdin
+        if had_override:
+            os.environ["INPUT_JSON"] = saved_override
+        else:
+            os.environ.pop("INPUT_JSON", None)
+
+
+def test_isolated_mode_cyrillic_path():
+    # Acceptance bar carried over from the old PowerShell shim: a working
+    # directory with Cyrillic characters must render correctly. sys.std*.
+    # reconfigure("utf-8") replaced the shim for this, and -I (isolated
+    # interpreter mode) must not interfere with it.
+    with tempfile.TemporaryDirectory() as sb:
+        env = no_buddy(sb)
+        payload = json.dumps({"workspace": {"current_dir": "/tmp/проект/папка"},
+                               "model": {"display_name": "Claude Opus 4.8"}})
+        r = run([PY, "-I", RENDER], payload, env)
+        check(r.returncode == 0, "isolated mode + Cyrillic path: exits 0")
+        check("проект/папка" in r.stdout, "isolated mode + Cyrillic path: renders intact")
+        check("�" not in r.stdout, "isolated mode + Cyrillic path: no mojibake")
+
+
+def test_stale_tick_files_swept():
+    # The tick lock/frame key includes session_id, so every finished session
+    # leaves its own pair of files in temp; git_info()'s existing sweep (day-old
+    # cutoff) was extended to cover them too.
+    with tempfile.TemporaryDirectory() as sb, tempfile.TemporaryDirectory() as tmproot:
+        stale_last = os.path.join(tmproot, "claude-statusline-tick.deadbeefdeadbeef.last")
+        stale_lock = os.path.join(tmproot, "claude-statusline-tick.deadbeefdeadbeef.lock")
+        old = time.time() - 90000  # well past the sweep's 1-day cutoff
+        for p in (stale_last, stale_lock):
+            with open(p, "w") as f:
+                f.write("x")
+            os.utime(p, (old, old))
+
+        env = no_buddy(sb)
+        env["TMPDIR"] = tmproot
+        env["TEMP"] = tmproot
+        env["TMP"] = tmproot
+        r = run([PY, RENDER], DEMO, env)
+        check(r.returncode == 0, "stale tick sweep: render exits 0")
+        check(not os.path.exists(stale_last), "stale tick sweep: .last file removed")
+        check(not os.path.exists(stale_lock), "stale tick sweep: .lock file removed")
+
+
 def main():
     print(f"python: {PY}")
     print(f"platform: {sys.platform} (os.name={os.name})\n")
@@ -316,6 +547,12 @@ def main():
     test_render_crash_proof()
     test_render_new_options()
     test_render_home_boundary()
+    test_branch_detection()
+    test_tick_lock()
+    test_tick_session_isolation()
+    test_read_payload_stdin_and_priority()
+    test_isolated_mode_cyrillic_path()
+    test_stale_tick_files_swept()
     test_config_validate_tolerates_removed_keys()
     test_uninstall_restores_latest_backup()
     test_install_uninstall_roundtrip()
