@@ -17,6 +17,7 @@
 import datetime
 import glob
 import hashlib
+import io
 import json
 import math
 import os
@@ -230,13 +231,21 @@ def git_info(cwd):
     # We only ever touch our own prefix, and only on a cache miss.
     try:
         cutoff = time.time() - 86400  # a day of staleness is plenty to keep
-        pattern = os.path.join(tempfile.gettempdir(), "claude-statusline-*.json")
-        for stale in glob.glob(pattern):
-            try:
-                if os.path.getmtime(stale) < cutoff:
-                    os.remove(stale)
-            except OSError:
-                pass
+        patterns = (
+            os.path.join(tempfile.gettempdir(), "claude-statusline-*.json"),
+            # The tick lock/frame key includes the session id (see _tick_paths),
+            # so every finished session leaves its own pair of files behind --
+            # sweep those too.
+            os.path.join(tempfile.gettempdir(), "claude-statusline-tick.*.last"),
+            os.path.join(tempfile.gettempdir(), "claude-statusline-tick.*.lock"),
+        )
+        for pattern in patterns:
+            for stale in glob.glob(pattern):
+                try:
+                    if os.path.getmtime(stale) < cutoff:
+                        os.remove(stale)
+                except OSError:
+                    pass
     except Exception:
         pass
     return branch, dirty
@@ -766,12 +775,197 @@ def main():
     print("\n".join(out))
 
 
-if __name__ == "__main__":
+# --- Tick-overlap guard -----------------------------------------------------
+# Claude Code polls the status line on a timer and does NOT wait for the
+# previous tick. If a tick misses its interval, the next one starts anyway,
+# and the straggler gets killed off via `taskkill /PID <pid> /T /F` (Windows;
+# documented only as "Claude Code cancels the in-flight script" -- the
+# mechanism itself isn't disclosed). That produces a spawn-and-kill carousel
+# that never converges under load: the heavier the load, the slower the tick,
+# the more overlaps. The lock makes a too-small refreshInterval harmless: while
+# the previous tick is still alive, a new one instantly hands back the last
+# successful frame and exits, spawning neither git nor a buddy subprocess.
+
+_TICK_STALE = 5.0      # seconds; safety net -- the git call itself is capped
+                        # at GIT_TIMEOUT (3s), so no live tick outlives that.
+_LAST_MAX_AGE = 300.0   # seconds; a frame older than this is not shown --
+                        # an empty status line beats a confidently stale one.
+
+
+def _tick_paths(session_id):
+    # The key includes the session id: a user can have several Claude Code
+    # windows open against the same ~/.claude at once. With a key shared across
+    # them, those sessions would (a) fight over one lock for no reason -- they
+    # don't need to serialise against each other -- and (b) a yielding tick
+    # would hand back ANOTHER session's frame: wrong directory, wrong branch,
+    # wrong context percentage.
+    cfg = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(
+        os.path.expanduser("~"), ".claude")
+    key = hashlib.sha256(
+        (cfg + "|" + (session_id or "")).encode("utf-8", "replace")).hexdigest()[:16]
+    base = os.path.join(tempfile.gettempdir(), "claude-statusline-tick." + key)
+    return base + ".lock", base + ".last"
+
+
+def _pid_alive(pid):
+    # Claude Code kills a straggling tick with taskkill /T /F, so the lock file
+    # routinely outlives the process that wrote it. Ask the OS whether the PID
+    # is still alive instead of waiting out the staleness window.
+    if pid <= 0:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False           # no such process
+        except PermissionError:
+            return True            # process exists, just owned by someone else
+        except OSError:
+            return False
+        return True
+    # os.kill(pid, 0) on Windows is TerminateProcess -- it would KILL the very
+    # process we're asking about. OpenProcess + GetExitCodeProcess only.
     try:
+        import ctypes  # lazy: paid only by the rare tick that hits the lock
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not h:
+            return False    # no such process (or not ours to query) -- lock is unowned
+        try:
+            code = ctypes.c_ulong()
+            if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                return False
+            return code.value == STILL_ACTIVE
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return False
+
+
+def _lock_holder_gone(lock_path):
+    # The lock is up for grabs if its owner is dead, or -- a safety net for
+    # when the PID couldn't be read or got reused -- if the file is older than
+    # any tick could legitimately live.
+    try:
+        with io.open(lock_path, encoding="ascii", errors="replace") as f:
+            pid = int((f.read(32) or "0").strip() or 0)
+    except (OSError, ValueError):
+        pid = 0
+    if pid and not _pid_alive(pid):
+        return True
+    try:
+        return time.time() - os.path.getmtime(lock_path) > _TICK_STALE
+    except OSError:
+        return False
+
+
+def _acquire_tick_lock(lock_path):
+    # O_EXCL is the atomic create: a race between two ticks has exactly one
+    # winner.
+    for _attempt in (0, 1):
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, str(os.getpid()).encode("ascii", "replace"))
+            finally:
+                os.close(fd)
+            return True
+        except FileExistsError:
+            # Lock is held. A live previous tick: yield. An abandoned one: take it.
+            if _lock_holder_gone(lock_path):
+                try:
+                    os.unlink(lock_path)
+                except OSError:
+                    return False
+                continue  # owner is dead: retry the create
+            return False
+        except OSError:
+            # temp dir unreachable: the lock isn't worth blocking the render over.
+            return True
+    return False
+
+
+def _release_tick_lock(lock_path):
+    try:
+        os.unlink(lock_path)
+    except OSError:
+        pass
+
+
+def _emit_last_render(last_path):
+    # Having yielded the lock, show the last successful frame: the status line
+    # stays meaningful instead of blanking out every time two ticks collide.
+    try:
+        if time.time() - os.path.getmtime(last_path) > _LAST_MAX_AGE:
+            return
+        with io.open(last_path, encoding="utf-8") as f:
+            sys.stdout.write(f.read())
+    except (OSError, ValueError):
+        pass
+
+
+def _render_and_cache(last_path):
+    # main() prints directly, so stdout is captured here: the same text goes
+    # both to the status line and to the frame cache for future yielding ticks.
+    buf = io.StringIO()
+    real_stdout = sys.stdout
+    try:
+        sys.stdout = buf
         main()
+    finally:
+        sys.stdout = real_stdout
+    text = buf.getvalue()
+    sys.stdout.write(text)
+    try:
+        tmp = last_path + ".tmp"
+        with io.open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, last_path)
+    except OSError:
+        pass
+
+
+def _read_payload():
+    # stdin is read exactly once. main() already knows how to take its data
+    # from INPUT_JSON, so what we read here is stashed there too -- that gets
+    # the session_id to us without main() losing anything.
+    try:
+        raw = sys.stdin.read()
+    except Exception:
+        raw = ""
+    # INPUT_JSON set from the outside wins over stdin (that's main()'s existing
+    # contract, used to drive the renderer in tests), so an override here is
+    # never clobbered.
+    override = os.environ.get("INPUT_JSON")
+    if override:
+        raw = override
+    elif raw:
+        os.environ["INPUT_JSON"] = raw
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            sid = data.get("session_id")
+            if isinstance(sid, str):
+                return sid
+    except Exception:
+        pass
+    return ""
+
+
+if __name__ == "__main__":
+    _lock_path, _last_path = _tick_paths(_read_payload())
+    if not _acquire_tick_lock(_lock_path):
+        _emit_last_render(_last_path)   # previous tick is still alive
+        sys.exit(0)
+    try:
+        _render_and_cache(_last_path)
     except Exception:
         # Last-resort guard. The renderer is on Claude Code's once-a-second hot
         # path; an uncaught exception would print a traceback straight into the
         # status line. The module's contract is "degrade, never crash", so on any
         # unforeseen error we exit cleanly with no output rather than a stack dump.
         pass
+    finally:
+        _release_tick_lock(_lock_path)
