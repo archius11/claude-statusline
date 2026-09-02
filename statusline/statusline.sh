@@ -15,10 +15,13 @@ set -o pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RENDER="$SCRIPT_DIR/claude-statusline-render.py"
 
+# -I (isolated mode) skips site-packages and PYTHON* env processing; render.py
+# is stdlib-only so nothing is lost, and it trims the interpreter's own
+# startup cost on every tick.
 if command -v python3 >/dev/null 2>&1; then
-    exec python3 "$RENDER"
+    exec python3 -I "$RENDER"
 elif command -v python >/dev/null 2>&1; then
-    exec python "$RENDER"
+    exec python -I "$RENDER"
 fi
 
 # No Python: drain stdin and print just the current directory.

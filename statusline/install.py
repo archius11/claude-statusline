@@ -127,7 +127,11 @@ def main():
         ps1_dest = os.path.join(cfg_dir, "claude-statusline.ps1")
         shutil.copyfile(ps1_src, ps1_dest)
         ok(f"Installed PowerShell shim → {ps1_dest} {DIM}(kept for manual/troubleshooting use, not used by default){NC}")
-        command = f"'{sys.executable}' '{render_dest}'"
+        # -I (isolated mode = -E -s and no script directory on sys.path) skips
+        # site-packages and PYTHON* env processing. render.py is stdlib-only,
+        # so nothing is lost, and it shaves the interpreter's own startup cost
+        # on every tick (measured: ~157ms -> ~135ms).
+        command = f"'{sys.executable}' -I '{render_dest}'"
         ok(f"statusLine wired directly to Python → {sys.executable}")
     else:
         launcher_src = os.path.join(here, "statusline.sh")
