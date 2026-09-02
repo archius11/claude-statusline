@@ -155,6 +155,58 @@ def burn(used, ts, win):
     return "🔴" if used * win > 100 * elapsed else "🟢"
 
 
+def _git_dir(cwd):
+    # Walk upward the same way `git rev-parse` does: the repo root can be
+    # several levels above the working directory.
+    d = os.path.abspath(cwd)
+    while True:
+        g = os.path.join(d, ".git")
+        if os.path.isdir(g):
+            return g
+        if os.path.isfile(g):
+            # Worktree or submodule: a one-line "gitdir: <path>" pointer.
+            try:
+                with io.open(g, encoding="utf-8", errors="replace") as f:
+                    line = f.readline().strip()
+            except OSError:
+                return ""
+            if line.startswith("gitdir:"):
+                p = line[7:].strip()
+                if not os.path.isabs(p):
+                    p = os.path.join(d, p)
+                return os.path.normpath(p)
+            return ""
+        parent = os.path.dirname(d)
+        if parent == d:
+            return ""
+        d = parent
+
+
+def _branch_from_head(cwd):
+    # `git rev-parse --abbrev-ref HEAD` costs a whole process (on Windows also
+    # a conhost and an antivirus scan), and the answer is one short line in
+    # .git/HEAD. Read it directly -- git isn't needed for this at all.
+    g = _git_dir(cwd)
+    if not g:
+        return ""
+    try:
+        with io.open(os.path.join(g, "HEAD"), encoding="utf-8", errors="replace") as f:
+            head = f.readline().strip()
+    except OSError:
+        return ""
+    if head.startswith("ref:"):
+        ref = head[4:].strip()
+        # Slice the prefix off, don't take the last path segment: a branch
+        # named feature/foo must stay feature/foo, not collapse to foo.
+        if ref.startswith("refs/heads/"):
+            return ref[len("refs/heads/"):]
+        return ref
+    # Detached HEAD (rebase / bisect / a checked-out tag or commit): bare SHA.
+    if len(head) >= 7 and all(c in "0123456789abcdef" for c in head.lower()):
+        return "@" + head[:7]
+    return ""
+
+
 def git_info(cwd):
     # Current branch and whether the working tree has uncommitted changes.
     # The result is cached briefly in a temp file keyed by the directory, so a
@@ -181,37 +233,22 @@ def git_info(cwd):
     # every ~1s, so an unbounded call would pile up blocked processes. On timeout
     # we degrade to empty/clean rather than freeze the status line.
     GIT_TIMEOUT = 3
-    branch, dirty = "", False
-    try:
-        branch = subprocess.check_output(
-            ["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"],
-            stderr=subprocess.DEVNULL, text=True, creationflags=_NO_WINDOW,
-            timeout=GIT_TIMEOUT).strip()
-        if branch == "HEAD":
-            # Detached HEAD (rebase / bisect / a checked-out tag or commit):
-            # show the short commit instead of the literal word 'HEAD'.
-            short = subprocess.check_output(
-                ["git", "-C", cwd, "rev-parse", "--short", "HEAD"],
-                stderr=subprocess.DEVNULL, text=True, creationflags=_NO_WINDOW,
-                timeout=GIT_TIMEOUT).strip()
-            if short:
-                branch = "@" + short
-    except Exception:
-        branch = ""  # not a repo (or git missing); cached below so we don't retry
+    dirty = False
+    branch = _branch_from_head(cwd)  # no spawn: reads .git/HEAD directly
 
     if branch:
-        # --quiet exits non-zero when there ARE changes; check unstaged + staged.
-        # (Untracked files are not counted as dirty, mirroring 'git diff'.)
+        # One call instead of two (was `diff --quiet` + `diff --cached --quiet`):
+        # any output means something changed, staged or not. -uno keeps
+        # untracked files out of it, mirroring the old `git diff` behaviour.
+        # --no-optional-locks keeps git from touching the index, so a
+        # background tick never contends for index.lock with the user's own
+        # git commands.
         try:
-            unstaged = subprocess.call(
-                ["git", "-C", cwd, "diff", "--quiet"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                creationflags=_NO_WINDOW, timeout=GIT_TIMEOUT)
-            staged = subprocess.call(
-                ["git", "-C", cwd, "diff", "--cached", "--quiet"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                creationflags=_NO_WINDOW, timeout=GIT_TIMEOUT)
-            dirty = unstaged != 0 or staged != 0
+            out = subprocess.check_output(
+                ["git", "--no-optional-locks", "-C", cwd, "status", "--porcelain", "-uno"],
+                stderr=subprocess.DEVNULL, text=True, creationflags=_NO_WINDOW,
+                timeout=GIT_TIMEOUT)
+            dirty = bool(out.strip())
         except Exception:
             dirty = False
 
