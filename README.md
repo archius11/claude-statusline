@@ -110,7 +110,7 @@ On Windows, point it straight at your Python interpreter and the renderer — th
 
 `refreshInterval: 60` is what the installer writes. Claude Code already redraws the status line on its own events (debounced ~300ms), so the timer is only there to keep the one time-dependent part, the rate-limit reset countdown and its burn-rate flag, current while the session sits idle. Its resolution is 0.1h (6 minutes), so once a minute is plenty, and every tick is a process start, which is expensive on Windows. Don't go below 60: the installer raises lower values to 60 on re-install, and the renderer's git cache TTL (90s) is tuned to stay above it.
 
-**Windows: no child processes.** On Windows the renderer never starts a child process. It doesn't run `git` (the branch comes straight from `.git/HEAD`) and it doesn't run buddy. A process that calls `CreateProcess` while its app window is unfocused leaks its primary token in the Windows kernel (paged pool grows until reboot), and a status line is in exactly that situation all day. The catch is that the dirty `*` after the branch name isn't shown on Windows.
+**Windows: one process per git status.** The branch comes straight from `.git/HEAD`, so only the dirty `*` needs `git`, at most once per 90 s per directory. The renderer calls the real `<Git>\ucrt64\bin\git.exe` (or `mingw64`) instead of the `Git\cmd\git.exe` launcher on PATH, which would start it as a second process, and runs it without a console window.
 </details>
 
 ## Configure

@@ -402,11 +402,7 @@ def test_branch_detection():
         check(render._git_dir(outside) == "", "branch: a non-repo directory has no .git dir")
         check(render._branch_from_head(outside) == "", "branch: a non-repo directory has no branch")
 
-        # Dirty detection (single `status --porcelain -uno` call). Unix only:
-        # on Windows the renderer never spawns git (see test_windows_no_children).
-        if os.name == "nt":
-            return
-        # Each case
+        # Dirty detection (single `status --porcelain -uno` call). Each case
         # gets its own repo, since git_info() caches its result per working
         # directory for GIT_CACHE_TTL seconds -- reusing one cwd across cases
         # here would just read back the first case's cached answer.
@@ -436,55 +432,31 @@ def test_branch_detection():
         check(modified_dirty is True, "dirty: editing a tracked file is detected")
 
 
-def test_windows_no_children():
-    # On Windows the renderer must not start ANY child process: a process that
-    # calls CreateProcess while its app window is unfocused leaks its primary
-    # token in the kernel. Simulate os.name == "nt" and make every subprocess
-    # entry point record the call instead of running it.
-    if not shutil.which("git"):
-        return  # needed to build the fixture repo
+def test_windows_real_git():
+    # Git for Windows launchers on PATH (Git\cmd, Git\bin) are skipped in
+    # favour of the real <Git>\ucrt64\bin\git.exe. Simulated, so it runs anywhere.
     render = _load_render()
-    calls = []
-
-    def record(*args, **kwargs):
-        calls.append(args)
-        raise AssertionError("subprocess called")
-
-    saved_name = os.name
-    saved = (render.subprocess.check_output, render.subprocess.run, render.subprocess.Popen)
-    saved_override = os.environ.get("BUDDY_STATUS_SCRIPT")
+    saved_name, saved_which = os.name, render.shutil.which
     with tempfile.TemporaryDirectory() as sb:
-        env = _git_env(os.path.join(sb, "ghome"))
-        repo = os.path.join(sb, "repo")
-        os.makedirs(repo)
-        _git(repo, env, "init", "-q", "-b", "main")
-        _commit_one_file(repo, env)
-        with open(os.path.join(repo, "f.txt"), "w") as f:
-            f.write("changed")  # really dirty: only git could tell
-        # An executable "buddy" pinned via the override, which would run on Unix.
-        fake_buddy = os.path.join(sb, "buddy-status.sh")
-        with open(fake_buddy, "w") as f:
-            f.write("#!/bin/sh\necho art\n")
-        os.chmod(fake_buddy, 0o755)
+        root = os.path.join(sb, "Git")
+        real = os.path.join(root, "ucrt64", "bin", "git.exe")
+        os.makedirs(os.path.dirname(real))
+        open(real, "w").close()
+        other = os.path.join(sb, "portable", "git.exe")
         try:
             os.name = "nt"
-            render.subprocess.check_output = render.subprocess.run = record
-            render.subprocess.Popen = record
-            os.environ["BUDDY_STATUS_SCRIPT"] = fake_buddy
-            branch, dirty = render.git_info(repo)
-            art = render.run_buddy()
+            for launcher in (os.path.join(root, "cmd", "git.exe"),
+                             os.path.join(root, "bin", "git.exe")):
+                render.shutil.which = lambda name, _p=launcher: _p
+                check(render._git_exe() == real,
+                      "windows: launcher " + os.path.basename(os.path.dirname(launcher))
+                      + "\\git.exe resolves to the real git")
+            render.shutil.which = lambda name: other
+            check(render._git_exe() == other, "windows: a git outside a launcher dir is used as is")
+            render.shutil.which = lambda name: None
+            check(render._git_exe() == "git", "windows: no git on PATH falls back to 'git'")
         finally:
-            os.name = saved_name
-            (render.subprocess.check_output, render.subprocess.run,
-             render.subprocess.Popen) = saved
-            if saved_override is None:
-                os.environ.pop("BUDDY_STATUS_SCRIPT", None)
-            else:
-                os.environ["BUDDY_STATUS_SCRIPT"] = saved_override
-    check(calls == [], "windows: the renderer starts no child process")
-    check(branch == "main", "windows: the branch is still shown (read from .git/HEAD)")
-    check(dirty is False, "windows: the dirty flag is not computed")
-    check(art == "", "windows: buddy is never run, not even via the override")
+            os.name, render.shutil.which = saved_name, saved_which
 
 
 def test_refresh_interval():
@@ -623,7 +595,7 @@ def main():
     test_render_new_options()
     test_render_home_boundary()
     test_branch_detection()
-    test_windows_no_children()
+    test_windows_real_git()
     test_refresh_interval()
     test_tick_lock()
     test_tick_session_isolation()

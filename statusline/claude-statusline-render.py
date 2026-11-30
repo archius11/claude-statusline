@@ -42,8 +42,9 @@ try:
 except Exception:
     pass
 
-# On Windows the renderer never starts a child process (see git_info and
-# run_buddy for why), so there is no CREATE_NO_WINDOW flag to pass around.
+# On Windows, keep git / buddy subprocesses from flashing a console window.
+# A no-op (0) everywhere else.
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 BRAILLE = "⠀"  # U+2800 Braille blank, buddy pads art lines with this.
 DOLLAR = "$"   # literal now that this is a real file, not a bash-quoted string.
@@ -206,6 +207,23 @@ def _branch_from_head(cwd):
     return ""
 
 
+def _git_exe():
+    # Git for Windows puts launchers on PATH (Git\cmd\git.exe, Git\bin\git.exe)
+    # that only start the real <Git>\<mingw>\bin\git.exe as a second process.
+    # Calling the real one directly saves that extra wrapper on every status.
+    found = shutil.which("git")
+    if os.name != "nt" or not found:
+        return found or "git"
+    d = os.path.dirname(os.path.abspath(found))
+    if os.path.basename(d).lower() in ("cmd", "bin"):
+        root = os.path.dirname(d)
+        for sub in ("ucrt64", "mingw64", "clangarm64", "mingw32"):
+            real = os.path.join(root, sub, "bin", "git.exe")
+            if os.path.isfile(real):
+                return real
+    return found
+
+
 def git_info(cwd):
     # Current branch and whether the working tree has uncommitted changes.
     #
@@ -213,17 +231,11 @@ def git_info(cwd):
     # file read, no process, so there's nothing worth caching (and a cached
     # branch would lag a checkout by up to the TTL).
     #
-    # The dirty flag is the only part that needs git, i.e. a child process.
-    # On Windows it is NOT computed at all: a process that spawns a child via
-    # CreateProcess while its app window is unfocused leaks its primary token
-    # in the kernel (+2 refs, paged pool grows until reboot -- a win32kfull
-    # bug), and the status line runs in exactly that situation all day. So on
-    # Windows the renderer must not have children, and the '*' marker is off
-    # there. Elsewhere one `git status` runs at most once per GIT_CACHE_TTL,
-    # cached in a temp file keyed by the directory. Every failure degrades to
-    # empty values, never a crash.
+    # The dirty flag is the only part that needs git: one `git status` at most
+    # once per GIT_CACHE_TTL, cached in a temp file keyed by the directory.
+    # Every failure degrades to empty values, never a crash.
     branch = _branch_from_head(cwd)  # no spawn: reads .git/HEAD directly
-    if not branch or os.name == "nt":
+    if not branch:
         return branch, False
 
     # Must stay ABOVE the statusLine refreshInterval (60s, the minimum we
@@ -254,8 +266,9 @@ def git_info(cwd):
     # tick never contends for index.lock with the user's own git commands.
     try:
         out = subprocess.check_output(
-            ["git", "--no-optional-locks", "-C", cwd, "status", "--porcelain", "-uno"],
-            stderr=subprocess.DEVNULL, text=True, timeout=GIT_TIMEOUT)
+            [_git_exe(), "--no-optional-locks", "-C", cwd, "status", "--porcelain", "-uno"],
+            stderr=subprocess.DEVNULL, text=True, creationflags=_NO_WINDOW,
+            timeout=GIT_TIMEOUT)
         dirty = bool(out.strip())
     except Exception:
         dirty = False
@@ -473,12 +486,6 @@ def run_buddy():
     # Run the buddy status script (if any) and capture its art. buddy reads its
     # own state files; it does not consume our stdin, so we hand it /dev/null.
     # Any failure (missing, not executable, errored) degrades to no art.
-    #
-    # Never on Windows, not even via BUDDY_STATUS_SCRIPT: buddy doesn't support
-    # it anyway, and the renderer must not start child processes there (see
-    # the CreateProcess token-leak note in git_info).
-    if os.name == "nt":
-        return ""
     script = find_buddy_script()
     if not script:
         return ""
@@ -490,7 +497,8 @@ def run_buddy():
         # subprocess error, so the except below also kills the child for us.
         return subprocess.run(
             [script], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, timeout=2).stdout
+            stderr=subprocess.DEVNULL, text=True, creationflags=_NO_WINDOW,
+            timeout=2).stdout
     except Exception:
         return ""
 
