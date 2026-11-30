@@ -402,7 +402,11 @@ def test_branch_detection():
         check(render._git_dir(outside) == "", "branch: a non-repo directory has no .git dir")
         check(render._branch_from_head(outside) == "", "branch: a non-repo directory has no branch")
 
-        # Dirty detection (single `status --porcelain -uno` call). Each case
+        # Dirty detection (single `status --porcelain -uno` call). Unix only:
+        # on Windows the renderer never spawns git (see test_windows_no_children).
+        if os.name == "nt":
+            return
+        # Each case
         # gets its own repo, since git_info() caches its result per working
         # directory for GIT_CACHE_TTL seconds -- reusing one cwd across cases
         # here would just read back the first case's cached answer.
@@ -430,6 +434,77 @@ def test_branch_detection():
             f.write("2")
         _, modified_dirty = render.git_info(modified_repo)
         check(modified_dirty is True, "dirty: editing a tracked file is detected")
+
+
+def test_windows_no_children():
+    # On Windows the renderer must not start ANY child process: a process that
+    # calls CreateProcess while its app window is unfocused leaks its primary
+    # token in the kernel. Simulate os.name == "nt" and make every subprocess
+    # entry point record the call instead of running it.
+    if not shutil.which("git"):
+        return  # needed to build the fixture repo
+    render = _load_render()
+    calls = []
+
+    def record(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("subprocess called")
+
+    saved_name = os.name
+    saved = (render.subprocess.check_output, render.subprocess.run, render.subprocess.Popen)
+    saved_override = os.environ.get("BUDDY_STATUS_SCRIPT")
+    with tempfile.TemporaryDirectory() as sb:
+        env = _git_env(os.path.join(sb, "ghome"))
+        repo = os.path.join(sb, "repo")
+        os.makedirs(repo)
+        _git(repo, env, "init", "-q", "-b", "main")
+        _commit_one_file(repo, env)
+        with open(os.path.join(repo, "f.txt"), "w") as f:
+            f.write("changed")  # really dirty: only git could tell
+        # An executable "buddy" pinned via the override, which would run on Unix.
+        fake_buddy = os.path.join(sb, "buddy-status.sh")
+        with open(fake_buddy, "w") as f:
+            f.write("#!/bin/sh\necho art\n")
+        os.chmod(fake_buddy, 0o755)
+        try:
+            os.name = "nt"
+            render.subprocess.check_output = render.subprocess.run = record
+            render.subprocess.Popen = record
+            os.environ["BUDDY_STATUS_SCRIPT"] = fake_buddy
+            branch, dirty = render.git_info(repo)
+            art = render.run_buddy()
+        finally:
+            os.name = saved_name
+            (render.subprocess.check_output, render.subprocess.run,
+             render.subprocess.Popen) = saved
+            if saved_override is None:
+                os.environ.pop("BUDDY_STATUS_SCRIPT", None)
+            else:
+                os.environ["BUDDY_STATUS_SCRIPT"] = saved_override
+    check(calls == [], "windows: the renderer starts no child process")
+    check(branch == "main", "windows: the branch is still shown (read from .git/HEAD)")
+    check(dirty is False, "windows: the dirty flag is not computed")
+    check(art == "", "windows: buddy is never run, not even via the override")
+
+
+def test_refresh_interval():
+    # The installer writes refreshInterval 60 (countdown only needs that),
+    # keeps a larger one on our own statusLine, and raises anything below 60.
+    for old, expected, label in (
+            (None, 60, "fresh install writes 60"),
+            (1, 60, "an old refreshInterval: 1 on our statusLine is raised to 60"),
+            (120, 120, "a larger refreshInterval on our statusLine is kept"),
+            ("junk", 60, "a non-numeric refreshInterval falls back to 60")):
+        with tempfile.TemporaryDirectory() as sb:
+            settings = os.path.join(sb, "settings.json")
+            if old is not None:
+                with open(settings, "w") as f:
+                    json.dump({"statusLine": {"type": "command",
+                                              "command": "/x/claude-statusline.sh",
+                                              "refreshInterval": old}}, f)
+            run([PY, INSTALL], env_extra={"CLAUDE_CONFIG_DIR": sb})
+            got = json.load(open(settings)).get("statusLine", {}).get("refreshInterval")
+            check(got == expected, f"refreshInterval: {label} (got {got!r})")
 
 
 def test_tick_lock():
@@ -519,8 +594,8 @@ def test_isolated_mode_cyrillic_path():
 
 def test_stale_tick_files_swept():
     # The tick lock/frame key includes session_id, so every finished session
-    # leaves its own pair of files in temp; git_info()'s existing sweep (day-old
-    # cutoff) was extended to cover them too.
+    # leaves its own pair of files in temp; the hourly sweep (day-old cutoff)
+    # covers them too, on every platform -- it no longer depends on git running.
     with tempfile.TemporaryDirectory() as sb, tempfile.TemporaryDirectory() as tmproot:
         stale_last = os.path.join(tmproot, "claude-statusline-tick.deadbeefdeadbeef.last")
         stale_lock = os.path.join(tmproot, "claude-statusline-tick.deadbeefdeadbeef.lock")
@@ -548,6 +623,8 @@ def main():
     test_render_new_options()
     test_render_home_boundary()
     test_branch_detection()
+    test_windows_no_children()
+    test_refresh_interval()
     test_tick_lock()
     test_tick_session_isolation()
     test_read_payload_stdin_and_priority()

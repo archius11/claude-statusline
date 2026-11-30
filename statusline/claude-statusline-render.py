@@ -42,9 +42,8 @@ try:
 except Exception:
     pass
 
-# On Windows, keep git / buddy subprocesses from flashing a console window on
-# every one-second refresh. A no-op (0) everywhere else.
-_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+# On Windows the renderer never starts a child process (see git_info and
+# run_buddy for why), so there is no CREATE_NO_WINDOW flag to pass around.
 
 BRAILLE = "⠀"  # U+2800 Braille blank, buddy pads art lines with this.
 DOLLAR = "$"   # literal now that this is a real file, not a bash-quoted string.
@@ -209,16 +208,29 @@ def _branch_from_head(cwd):
 
 def git_info(cwd):
     # Current branch and whether the working tree has uncommitted changes.
-    # The result is cached briefly in a temp file keyed by the directory, so a
-    # 1-second status refresh doesn't fork git on every tick; the cache expires
-    # after GIT_CACHE_TTL seconds. Every failure degrades to a live read or to
-    # empty values, never a crash. (Unlike a single shared cache file, the
-    # per-directory key keeps separate repos / worktrees from clobbering each
-    # other, and mtime comes from os.path.getmtime so it is correct everywhere.)
-    # Must stay >= the statusLine refreshInterval, or every tick misses the
-    # cache and forks git again -- this has already regressed once when the
-    # interval was raised without touching this constant.
-    GIT_CACHE_TTL = 30
+    #
+    # The branch is read live from .git/HEAD on every tick: it's one short
+    # file read, no process, so there's nothing worth caching (and a cached
+    # branch would lag a checkout by up to the TTL).
+    #
+    # The dirty flag is the only part that needs git, i.e. a child process.
+    # On Windows it is NOT computed at all: a process that spawns a child via
+    # CreateProcess while its app window is unfocused leaks its primary token
+    # in the kernel (+2 refs, paged pool grows until reboot -- a win32kfull
+    # bug), and the status line runs in exactly that situation all day. So on
+    # Windows the renderer must not have children, and the '*' marker is off
+    # there. Elsewhere one `git status` runs at most once per GIT_CACHE_TTL,
+    # cached in a temp file keyed by the directory. Every failure degrades to
+    # empty values, never a crash.
+    branch = _branch_from_head(cwd)  # no spawn: reads .git/HEAD directly
+    if not branch or os.name == "nt":
+        return branch, False
+
+    # Must stay ABOVE the statusLine refreshInterval (60s, the minimum we
+    # allow), or every timer tick misses the cache and forks git again --
+    # this has already regressed once when the interval changed without
+    # touching this constant.
+    GIT_CACHE_TTL = 90
     key = hashlib.sha256(cwd.encode("utf-8", "replace")).hexdigest()[:16]
     cache_path = os.path.join(tempfile.gettempdir(), f"claude-statusline-git.{key}.json")
 
@@ -227,48 +239,59 @@ def git_info(cwd):
         if time.time() - os.path.getmtime(cache_path) < GIT_CACHE_TTL:
             with open(cache_path, encoding="utf-8") as f:
                 c = json.load(f)
-            return c.get("branch", ""), bool(c.get("dirty", False))
+            return branch, bool(c.get("dirty", False))
     except Exception:
         pass  # missing / stale / unreadable -> fall through to a live read
 
-    # A hard timeout on every git call: on a huge or network-mounted (WSL /mnt,
-    # SMB) repo a single status can stall for seconds, and the renderer reruns
-    # every ~1s, so an unbounded call would pile up blocked processes. On timeout
-    # we degrade to empty/clean rather than freeze the status line.
+    # A hard timeout on the git call: on a huge or network-mounted (WSL /mnt,
+    # SMB) repo a single status can stall for seconds; an unbounded call would
+    # let blocked processes pile up. On timeout we degrade to clean.
     GIT_TIMEOUT = 3
-    dirty = False
-    branch = _branch_from_head(cwd)  # no spawn: reads .git/HEAD directly
-
-    if branch:
-        # One call instead of two (was `diff --quiet` + `diff --cached --quiet`):
-        # any output means something changed, staged or not. -uno keeps
-        # untracked files out of it, mirroring the old `git diff` behaviour.
-        # --no-optional-locks keeps git from touching the index, so a
-        # background tick never contends for index.lock with the user's own
-        # git commands.
-        try:
-            out = subprocess.check_output(
-                ["git", "--no-optional-locks", "-C", cwd, "status", "--porcelain", "-uno"],
-                stderr=subprocess.DEVNULL, text=True, creationflags=_NO_WINDOW,
-                timeout=GIT_TIMEOUT)
-            dirty = bool(out.strip())
-        except Exception:
-            dirty = False
+    # One call instead of two (was `diff --quiet` + `diff --cached --quiet`):
+    # any output means something changed, staged or not. -uno keeps untracked
+    # files out of it, mirroring the old `git diff` behaviour.
+    # --no-optional-locks keeps git from touching the index, so a background
+    # tick never contends for index.lock with the user's own git commands.
+    try:
+        out = subprocess.check_output(
+            ["git", "--no-optional-locks", "-C", cwd, "status", "--porcelain", "-uno"],
+            stderr=subprocess.DEVNULL, text=True, timeout=GIT_TIMEOUT)
+        dirty = bool(out.strip())
+    except Exception:
+        dirty = False
 
     # Persist the result (atomically; a non-writable temp dir just means no cache).
     try:
         tmp = cache_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"branch": branch, "dirty": dirty}, f)
+            json.dump({"dirty": dirty}, f)
         os.replace(tmp, cache_path)
     except Exception:
         pass
 
+    return branch, dirty
+
+
+def _sweep_stale_temp_files():
     # Best-effort sweep of stale cache files. One file is created per distinct
     # working directory and the TTL only governs freshness, not lifetime, so
     # nothing else ever deletes them; on a %TEMP% that isn't cleared on reboot
     # (Windows) heavy multi-project use would otherwise accumulate them forever.
-    # We only ever touch our own prefix, and only on a cache miss.
+    # We only ever touch our own prefix, and at most once per _SWEEP_EVERY
+    # seconds: a stamp file's mtime records the last sweep, so the per-tick
+    # cost is one stat() instead of three directory globs.
+    _SWEEP_EVERY = 3600
+    stamp = os.path.join(tempfile.gettempdir(), "claude-statusline-sweep.stamp")
+    try:
+        if time.time() - os.path.getmtime(stamp) < _SWEEP_EVERY:
+            return
+    except OSError:
+        pass  # no stamp yet -> sweep now
+    try:
+        with open(stamp, "w"):
+            pass  # create / bump mtime before sweeping, so a crash can't loop
+    except OSError:
+        return  # temp dir not writable: nothing we could delete either
     try:
         cutoff = time.time() - 86400  # a day of staleness is plenty to keep
         patterns = (
@@ -288,7 +311,6 @@ def git_info(cwd):
                     pass
     except Exception:
         pass
-    return branch, dirty
 
 
 def _runnable_buddy_status(root):
@@ -408,14 +430,14 @@ def find_buddy_script():
         return override
 
     # buddy doesn't support Windows. Skip auto-discovery there: nothing to find,
-    # and this avoids reading Claude's user config on every one-second refresh.
+    # and this avoids reading Claude's user config on every tick.
     if os.name == "nt":
         return ""
 
     # Cache the discovery result briefly. _discover_buddy_script parses Claude's
     # ~/.claude.json (which grows large for heavy users) and probes PATH, and the
-    # renderer reruns every ~1s — without this a buddy-less user would re-parse
-    # that file every second. Buddy presence rarely changes mid-session, so a
+    # renderer reruns on every Claude Code event — without this a buddy-less
+    # user would re-parse that file on each one. Buddy presence rarely changes mid-session, so a
     # short TTL is invisible in practice; a cached path is re-validated on read
     # so a removed buddy isn't served stale.
     BUDDY_CACHE_TTL = 30
@@ -451,19 +473,24 @@ def run_buddy():
     # Run the buddy status script (if any) and capture its art. buddy reads its
     # own state files; it does not consume our stdin, so we hand it /dev/null.
     # Any failure (missing, not executable, errored) degrades to no art.
+    #
+    # Never on Windows, not even via BUDDY_STATUS_SCRIPT: buddy doesn't support
+    # it anyway, and the renderer must not start child processes there (see
+    # the CreateProcess token-leak note in git_info).
+    if os.name == "nt":
+        return ""
     script = find_buddy_script()
     if not script:
         return ""
     try:
-        # Hard timeout: the renderer reruns every ~1s, so a buddy script that
+        # Hard timeout: the renderer reruns on every event, so a buddy script that
         # blocks (lock, network, a hung bun/node child, a stray sleep) must not
         # wedge us forever and let stuck processes pile up — on timeout we just
         # drop the art and render the clean single line. TimeoutExpired is a
         # subprocess error, so the except below also kills the child for us.
         return subprocess.run(
             [script], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, creationflags=_NO_WINDOW,
-            timeout=2).stdout
+            stderr=subprocess.DEVNULL, text=True, timeout=2).stdout
     except Exception:
         return ""
 
@@ -530,7 +557,7 @@ def load_config(path, defaults):
             parent = os.path.dirname(path)
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            # Exclusive create, never "w": the renderer runs every ~1s, so an
+            # Exclusive create, never "w": the renderer runs on every event, so an
             # exists()-then-open('w') would race the config engine's atomic
             # replace and truncate a config the user just saved. open(..,'x')
             # fails harmlessly (caught below) if the file appeared meanwhile.
@@ -1001,8 +1028,9 @@ if __name__ == "__main__":
         sys.exit(0)
     try:
         _render_and_cache(_last_path)
+        _sweep_stale_temp_files()
     except Exception:
-        # Last-resort guard. The renderer is on Claude Code's once-a-second hot
+        # Last-resort guard. The renderer is on Claude Code's per-event hot
         # path; an uncaught exception would print a traceback straight into the
         # status line. The module's contract is "degrade, never crash", so on any
         # unforeseen error we exit cleanly with no output rather than a stack dump.

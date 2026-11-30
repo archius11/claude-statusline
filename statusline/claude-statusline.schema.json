@@ -30,7 +30,7 @@
           "type": "bool",
           "default": true,
           "label": "Dirty marker",
-          "help": "Show a '*' after the branch when the working tree has uncommitted changes (staged or unstaged).",
+          "help": "Show a '*' after the branch when the working tree has uncommitted changes (staged or unstaged). Not available on Windows, where the status line never starts git.",
           "aliases": ["dirty", "git-dirty", "modified"]
         }
       }
