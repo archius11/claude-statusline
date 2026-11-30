@@ -76,7 +76,8 @@ On Linux, WSL, or macOS:
   "statusLine": {
     "type": "command",
     "command": "/absolute/path/to/statusline.sh",
-    "padding": 1
+    "padding": 1,
+    "refreshInterval": 60
   }
 }
 ```
@@ -88,7 +89,8 @@ On Windows, point it straight at your Python interpreter and the renderer — th
   "statusLine": {
     "type": "command",
     "command": "'C:\\path\\to\\python.exe' -I 'C:\\path\\to\\claude-statusline-render.py'",
-    "padding": 1
+    "padding": 1,
+    "refreshInterval": 60
   }
 }
 ```
@@ -100,17 +102,20 @@ On Windows, point it straight at your Python interpreter and the renderer — th
   "statusLine": {
     "type": "command",
     "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\\path\\to\\statusline.ps1'",
-    "padding": 1
+    "padding": 1,
+    "refreshInterval": 60
   }
 }
 ```
 
-None of these set `refreshInterval`: Claude Code redraws the status line on its own events too, not just the timer, so leaving it unset doesn't freeze the line — it just stops paying for an extra process spawn on a fixed clock as well. Set one only if you specifically want a guaranteed periodic tick (see the CPU note below before picking a value on Windows).
+`refreshInterval: 60` is what the installer writes. Claude Code already redraws the status line on its own events (debounced ~300ms), so the timer is only there to keep the one time-dependent part, the rate-limit reset countdown and its burn-rate flag, current while the session sits idle. Its resolution is 0.1h (6 minutes), so once a minute is plenty, and every tick is a process start, which is expensive on Windows. Don't go below 60: the installer raises lower values to 60 on re-install, and the renderer's git cache TTL (90s) is tuned to stay above it.
+
+**Windows: no child processes.** On Windows the renderer never starts a child process. It doesn't run `git` (the branch comes straight from `.git/HEAD`) and it doesn't run buddy. A process that calls `CreateProcess` while its app window is unfocused leaks its primary token in the Windows kernel (paged pool grows until reboot), and a status line is in exactly that situation all day. The catch is that the dirty `*` after the branch name isn't shown on Windows.
 </details>
 
 ## Configure
 
-Type **`/statusline`** in Claude Code to toggle segments and adjust thresholds. There's no file to edit, and changes show up on the next refresh, about a second later.
+Type **`/statusline`** in Claude Code to toggle segments and adjust thresholds. There's no file to edit, and changes show up on the next redraw (the next Claude Code event, or within a minute).
 
 ```
 /statusline                    → guided menu

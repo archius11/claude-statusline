@@ -19,6 +19,10 @@ import os
 # stem rather than a single filename.
 MARKER = "claude-statusline"
 
+# Seconds between timer ticks, and also the floor we enforce. The renderer's
+# GIT_CACHE_TTL must stay above it (see git_info in the renderer).
+REFRESH_INTERVAL = 60
+
 
 def is_ours(status_line):
     return isinstance(status_line, dict) and MARKER in status_line.get("command", "")
@@ -109,19 +113,25 @@ def install(settings_path, command, backup_path):
                 _write_backup(old, secondary)
                 backed_up = secondary
 
+    # Claude Code redraws the status line on its own events (debounced
+    # ~300ms), so the timer exists only for the one time-dependent part: the
+    # rate-limit reset countdown (0.1h = 6 min resolution) and its burn-rate
+    # flag. Once a minute is plenty for that and keeps an idle session at
+    # <= 1 tick/min -- every tick is a process spawn, a real cost on Windows.
+    # A larger value the user (or an older install) set on OUR statusLine is
+    # kept; anything below the floor -- older installs wrote 1 -- is raised.
+    refresh = REFRESH_INTERVAL
+    if is_ours(old) and isinstance(old, dict):
+        try:
+            refresh = max(REFRESH_INTERVAL, int(old.get("refreshInterval", REFRESH_INTERVAL)))
+        except (TypeError, ValueError):
+            pass  # hand-typed garbage -> our default
     new_status_line = {
         "type": "command",
         "command": command,
         "padding": 1,
+        "refreshInterval": refresh,
     }
-    # No refreshInterval: Claude Code also redraws the status line on its own
-    # events, not just the timer, so omitting it doesn't leave the line stale
-    # -- it just stops paying for an extra process spawn on a fixed clock (a
-    # real cost on Windows). If the user, or an older version of this
-    # installer, already set one on OUR statusLine, keep it rather than
-    # silently discarding a choice they made on purpose.
-    if is_ours(old) and isinstance(old, dict) and "refreshInterval" in old:
-        new_status_line["refreshInterval"] = old["refreshInterval"]
     settings["statusLine"] = new_status_line
     _atomic_write_json(settings_path, settings)
     return backed_up
