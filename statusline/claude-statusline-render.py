@@ -264,10 +264,12 @@ def git_info(cwd):
     # files out of it, mirroring the old `git diff` behaviour.
     # --no-optional-locks keeps git from touching the index, so a background
     # tick never contends for index.lock with the user's own git commands.
+    # Bytes, not text: with core.quotePath=false paths come as UTF-8, and the
+    # locale codec (cp1251 on Windows) fails on them -> always "clean".
     try:
         out = subprocess.check_output(
             [_git_exe(), "--no-optional-locks", "-C", cwd, "status", "--porcelain", "-uno"],
-            stderr=subprocess.DEVNULL, text=True, creationflags=_NO_WINDOW,
+            stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW,
             timeout=GIT_TIMEOUT)
         dirty = bool(out.strip())
     except Exception:

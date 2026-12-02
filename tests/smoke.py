@@ -431,6 +431,19 @@ def test_branch_detection():
         _, modified_dirty = render.git_info(modified_repo)
         check(modified_dirty is True, "dirty: editing a tracked file is detected")
 
+        # Non-ASCII path with core.quotePath=false: git prints raw UTF-8, which the
+        # locale codec (cp1251 on Windows) can't decode. Full renderer, UTF-8 mode off.
+        cyr_repo = os.path.join(sb, "cyr")
+        os.makedirs(cyr_repo)
+        _git(cyr_repo, env, "init", "-q")
+        _git(cyr_repo, env, "config", "core.quotePath", "false")
+        _commit_one_file(cyr_repo, env, name="ИмяМодуля.bsl")
+        with open(os.path.join(cyr_repo, "ИмяМодуля.bsl"), "w") as f:
+            f.write("2")
+        payload = json.dumps({"session_id": "smoke-cyr", "workspace": {"current_dir": cyr_repo}})
+        r = run([PY, "-I", "-X", "utf8=0", RENDER], payload, no_buddy(os.path.join(sb, "cyr-home")))
+        check("*" in r.stdout, "dirty: a modified file with a Cyrillic name shows '*'")
+
 
 def test_windows_real_git():
     # Git for Windows launchers on PATH (Git\cmd, Git\bin) are skipped in
