@@ -115,6 +115,64 @@ def fmtsz(n):
     return f"{n // 1000}K"
 
 
+def context_tokens(ctx):
+    # Tokens currently in the context window, from the last API response:
+    # input + cache writes + cache reads of 'current_usage'. Returns None when
+    # it isn't reported (older Claude Code, before the first response, right
+    # after /compact), so the caller can fall back.
+    #
+    # We sum current_usage instead of reading 'total_input_tokens': the docs
+    # define the latter as exactly this sum today, but older Claude Code used
+    # the same name for a cumulative per-session counter, which would be wrong.
+    usage = ctx.get("current_usage")
+    if not isinstance(usage, dict):
+        return None
+    total = 0
+    for key in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"):
+        value = num(usage.get(key))
+        if value is not None and value > 0:
+            total += value
+    return int(total) if total > 0 else None
+
+
+def compact_window(tokens, pct, ctx_size):
+    # The window 'used_percentage' is measured against. Claude Code reports the
+    # percentage against the AUTO-COMPACT window (400K by default on 1M models,
+    # or whatever /autocompact set), not against context_window_size, and it
+    # doesn't report that window itself. So we recover it as tokens / percent.
+    #
+    # The percentage arrives as a whole number, so the raw estimate is fuzzy
+    # (62850 tokens at 16% -> 392.8K). The true percentage lies within about one
+    # point of the reported one, which bounds the real window; inside those bounds
+    # we pick the roundest value (multiple of 100K, then 50K, 10K, 1K) nearest
+    # the estimate, which lands on the real setting (400K) and keeps it stable.
+    if not tokens or not pct or pct <= 0:
+        return None
+    estimate = tokens * 100 / pct
+    low = tokens * 100 / (pct + 1)
+    high = tokens * 100 / (pct - 1) if pct > 1 else estimate * 4
+    window = None
+    # The likely settings win when they fit: the full window (auto-compact off
+    # or '/autocompact 1M') and the 400K 'auto' default. This matters early in
+    # a session, when the low percentage leaves the bounds wide.
+    likely = [w for w in (ctx_size, 400_000)
+              if w and low <= w <= high and (not ctx_size or w <= ctx_size)]
+    if likely:
+        return int(min(likely, key=lambda c: abs(c - estimate)))
+    for step in (100_000, 50_000, 10_000, 1_000):
+        first = -(-int(low) // step) * step  # smallest multiple of step >= low
+        candidates = range(first, int(high) + 1, step)
+        if len(candidates):
+            window = min(candidates, key=lambda c: abs(c - estimate))
+            break
+    if window is None:
+        window = int(round(estimate))
+    # Claude Code caps the auto-compact window at the model's context window.
+    if ctx_size and window > ctx_size:
+        window = int(ctx_size)
+    return window
+
+
 def fmtrst(ts, win):
     # Time left until a rate-limit window resets, as '1.5h' or '2.3d'.
     ts = num(ts)
@@ -651,8 +709,9 @@ def main():
     model = (data.get("model") or {}).get("display_name", "")
     # Plain slice instead of str.removeprefix so we don't silently require Python 3.9+.
     model_short = model[len("Claude "):] if model.startswith("Claude ") else model
-    # Drop the window-size note from the model name, since the context segment below
-    # already shows it (e.g. 'ctx 1M'), so 'Opus 4.8 (1M context)' -> 'Opus 4.8'.
+    # Drop the window-size note from the model name to keep it short; the context
+    # segment below labels the window it fills against (e.g. 'ctx 400K'), so
+    # 'Opus 4.8 (1M context)' -> 'Opus 4.8'.
     paren = model_short.find(" (")
     if paren != -1 and model_short.rstrip().endswith("context)"):
         model_short = model_short[:paren].rstrip()
@@ -744,7 +803,18 @@ def main():
 
     if ctx_cfg.get("enable", True) and ctx_pct is not None:
         p = int(round(ctx_pct))
-        used = ctx_pct * int(ctx_size) / 100 if ctx_size else None
+        # The bar and the percentage are Claude Code's own 'used_percentage',
+        # i.e. how full the auto-compact window is. The token count and the
+        # window label need care: see context_tokens / compact_window.
+        tokens = context_tokens(ctx)
+        if tokens is not None:
+            used = tokens
+            window = compact_window(tokens, ctx_pct, ctx_size) or ctx_size
+        else:
+            # No live token counts: older Claude Code, whose percentage is
+            # against the full context window, so the old derivation holds.
+            used = ctx_pct * int(ctx_size) / 100 if ctx_size else None
+            window = ctx_size
         if used is not None:
             # Colour by absolute tokens used, against the configured thresholds.
             if used >= cfg_int(ctx_cfg, "red", 250000):
@@ -765,7 +835,9 @@ def main():
             value = f"{p}% {fmtsz(used)}"
         else:
             value = f"{p}%"
-        sl = fmtsz(ctx_size)
+        # Label with the window the bar fills against (e.g. 'ctx 400K' on a 1M
+        # model with the default auto-compact window), not the model's maximum.
+        sl = fmtsz(window)
         sp = f" {sl}" if sl else ""
         if ctx_cfg.get("progress_bar", True):
             # The bar carries the threshold colour; the value stays plain.

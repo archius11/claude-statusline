@@ -26,7 +26,7 @@ The renderer is one Python file that behaves the same everywhere. On Linux, WSL,
 - **Workspace**: the last two path components, in bold.
 - **Branch and model**: your current git branch and the model you're on.
 - **Effort**: the active reasoning effort, like `max effort`. It disappears when the model has no effort level.
-- **Context**: a colour-coded bar with the used percentage and the window size (`200K` or `1M`). You can switch the percentage to a token count, or hide the bar.
+- **Context**: a colour-coded bar with the used percentage and the window it fills against. Claude Code measures the percentage against the auto-compact window, not the model's full window, so a 1M model on the default `auto` setting shows `400K`, and `/autocompact 1M` shows `1M`. You can switch the percentage to a token count, or hide the bar.
 - **5h and 7d**: rate-limit usage, with how long until each window resets.
 - **Burn-rate flag**: a 🔴/🟢 after each reset time. 🔴 means you'll hit the limit *before* the window resets; 🟢 means you're on pace or have room to spare.
 

@@ -145,6 +145,49 @@ def test_render_new_options():
         check(_count_bars(off.stdout) == 0, "context progress_bar=false removes the bar")
 
 
+def test_context_against_autocompact_window():
+    # Real Claude Code 2.1.336 payload (Opus 5.5, 1M model, default 'auto'):
+    # used_percentage (16) is measured against the 400K auto-compact window, not
+    # context_window_size. Tokens must come from current_usage (62850 -> '62K'),
+    # not 16% of 1M (= 160K), and the label must name the 400K window.
+    ctx = {"total_input_tokens": 62850, "total_output_tokens": 862,
+           "context_window_size": 1000000, "used_percentage": 16,
+           "remaining_percentage": 84,
+           "current_usage": {"input_tokens": 2, "output_tokens": 862,
+                             "cache_creation_input_tokens": 2516,
+                             "cache_read_input_tokens": 60332}}
+    payload = json.dumps({"context_window": ctx})
+    with tempfile.TemporaryDirectory() as sb:
+        env = no_buddy(sb)
+        with open(env["STATUSLINE_CONFIG"], "w") as f:
+            json.dump({"context": {"display": "both"}}, f)
+        r = run([PY, RENDER], payload, env)
+        check(r.returncode == 0, "auto-compact render exits 0")
+        check("16% 62K" in r.stdout, "context tokens come from current_usage, not pct x 1M")
+        check("160K" not in r.stdout, "no 2.5x inflated token count")
+        check("ctx 400K" in r.stdout, "context label names the auto-compact window")
+        check("ctx 1M" not in r.stdout, "context label is not the model maximum")
+
+        # '/autocompact 1M': the percentage is against the full window again.
+        ctx2 = dict(ctx, used_percentage=6, remaining_percentage=94)
+        r = run([PY, RENDER], json.dumps({"context_window": ctx2}), env)
+        check("ctx 1M" in r.stdout, "full-window auto-compact keeps the 1M label")
+
+        # Below the 200K yellow threshold by real tokens -> green, not red.
+        r = run([PY, RENDER], json.dumps({"context_window": dict(
+            ctx, used_percentage=45,
+            current_usage={"input_tokens": 0, "cache_read_input_tokens": 180000})}), env)
+        check("\033[32m[" in r.stdout, "180K of 400K colours green (old code said 450K, red)")
+
+    # Unit-level: the window estimate survives the whole-number percentage.
+    render = _load_render()
+    check(render.compact_window(62850, 16, 1000000) == 400000, "compact_window: real sample -> 400K")
+    check(render.compact_window(20000, 5, 1000000) == 400000, "compact_window: early session -> 400K")
+    check(render.compact_window(300000, 75, 200000) == 200000, "compact_window: capped at the model window")
+    check(render.compact_window(5000, 0, 1000000) is None, "compact_window: 0% -> unknown")
+    check(render.context_tokens({"current_usage": None}) is None, "context_tokens: null usage -> None")
+
+
 def test_render_home_boundary():
     # Home is replaced with '~' only on a path-component boundary: a sibling
     # directory that merely shares the home prefix must not be mangled.
@@ -606,6 +649,7 @@ def main():
     test_render_single_line()
     test_render_crash_proof()
     test_render_new_options()
+    test_context_against_autocompact_window()
     test_render_home_boundary()
     test_branch_detection()
     test_windows_real_git()
